@@ -851,6 +851,11 @@ pub struct Preferences {
     /// previous folder windows at logon"); off, as in Explorer.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub restore_session: bool,
+    /// The app stays loaded for a while after its last window closes, so
+    /// the next one opens at once, as Windows Explorer always runs. Off, it
+    /// ends with its last window. Stored only when off.
+    #[serde(skip_serializing_if = "is_true")]
+    pub stay_ready: bool,
     /// The first window of a start asks to make the app the default file
     /// explorer while it is not, as the owner chose. Off, it never asks,
     /// as Windows 11 File Explorer never does. "Don't ask again" turns it
@@ -1253,6 +1258,7 @@ impl Default for Preferences {
             explorer_icons: None,
             file_icons: FileIcons::new(),
             restore_session: false,
+            stay_ready: true,
             ask_to_make_default: true,
             startup_folder: None,
             begin_in_split_view: false,
@@ -1518,6 +1524,7 @@ impl Preferences {
         if update.star_prompt_dismissed == Some(true) {
             self.star_prompt_dismissed = true;
         }
+        replace_if_some(&mut self.stay_ready, update.stay_ready);
         replace_if_some(&mut self.ask_to_make_default, update.ask_to_make_default);
         replace_if_some(
             &mut self.default_prompt_snooze_until,
@@ -2204,6 +2211,8 @@ pub struct PreferencesUpdate {
     pub star_prompt_launches: Option<u32>,
     /// The GitHub star prompt was dismissed; `false` is ignored.
     pub star_prompt_dismissed: Option<bool>,
+    /// See [`Preferences::stay_ready`].
+    pub stay_ready: Option<bool>,
     /// See [`Preferences::ask_to_make_default`].
     pub ask_to_make_default: Option<bool>,
     /// See [`Preferences::default_prompt_snooze_until`].
@@ -2244,7 +2253,7 @@ impl PreferencesUpdate {
         };
         let text = |key: &str| values.get(key).and_then(Value::as_str);
         let flag = |key: &str| values.get(key).and_then(Value::as_bool);
-        let mut update = Self {
+        Ok(Self {
             theme: text("theme").and_then(Theme::from_key),
             view: text("view").and_then(View::from_key),
             show_details_pane: flag("details"),
@@ -2421,28 +2430,10 @@ impl PreferencesUpdate {
                 .and_then(Value::as_u64)
                 .map(|launches| u32::try_from(launches).unwrap_or(u32::MAX)),
             star_prompt_dismissed: flag("starPromptDismissed"),
+            stay_ready: flag("stayReady"),
             ask_to_make_default: flag("askToMakeDefault"),
             default_prompt_snooze_until: values.get("defaultPromptSnoozeUntil").and_then(Value::as_u64),
-        };
-        update.ask_nothing_in_earlier_windows_mode();
-        Ok(update)
-    }
-
-    /// Pure Windows mode turned on by a build without "Ask to make
-    /// `OpenXplorer` the default file explorer" remembers nothing of it:
-    /// read so, asking is off, its Windows value, and on is remembered for
-    /// when the mode is turned off, as if the mode had set it.
-    fn ask_nothing_in_earlier_windows_mode(&mut self) {
-        const KEY: &str = "askToMakeDefault";
-        if self.ask_to_make_default.is_some() {
-            return;
-        }
-        if let Some(windows_mode::WindowsModeChange::On(before)) = &mut self.windows_mode {
-            if !before.contains_key(KEY) {
-                before.insert(KEY.to_owned(), Value::Bool(true));
-                self.ask_to_make_default = Some(false);
-            }
-        }
+        })
     }
 }
 

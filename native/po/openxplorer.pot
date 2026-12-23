@@ -6175,6 +6175,10 @@ msgstr[0] ""
 msgstr[1] ""
 
 #: crates/ox-app/src/settings_page/startup.rs
+msgid "After you close the last window, OpenXplorer stays in memory for 30 minutes so the next window opens faster. Off, it closes with its last window."
+msgstr ""
+
+#: crates/ox-app/src/settings_page/startup.rs
 msgid "Ask to make OpenXplorer the default file explorer"
 msgstr ""
 
@@ -6184,6 +6188,10 @@ msgstr ""
 
 #: crates/ox-app/src/settings_page/startup.rs
 msgid "Home shows your Quick access folders, the files you opened lately and your favorite files, as in Windows 11, instead of the home folder's contents. Off by default."
+msgstr ""
+
+#: crates/ox-app/src/settings_page/startup.rs
+msgid "Keep OpenXplorer ready"
 msgstr ""
 
 #: crates/ox-app/src/settings_page/startup.rs
@@ -6228,6 +6236,10 @@ msgstr ""
 
 #: crates/ox-app/src/settings_page/startup.rs
 msgid "default file explorer file manager prompt ask make default first run start remind me later don't ask again"
+msgstr ""
+
+#: crates/ox-app/src/settings_page/startup.rs
+msgid "fast start faster startup quick launch background preload memory ram resident running close last window quit speed performance"
 msgstr ""
 
 #: crates/ox-app/src/settings_page/startup.rs
@@ -12037,7 +12049,7 @@ msgstr ""
 msgid "Only files, folders and links can be copied as administrator."
 msgstr ""
 
-#: crates/ox-core/src/gio_node/kernel_copy.rs crates/ox-core/src/transfer/stream_copy.rs
+#: crates/ox-core/src/gio_node/kernel_copy.rs crates/ox-core/src/gio_node/share_copy.rs crates/ox-core/src/transfer/stream_copy.rs
 msgid "The original changed while it was copied, so the copy was not kept. Nothing was published."
 msgstr ""
 
@@ -14822,6 +14834,10 @@ msgstr ""
 
 #: packaging/data/io.winspace.Development.Native.metainfo.xml packaging/data/io.winspace.Development.metainfo.xml
 msgid "JSON the app reads, such as the update server's answer, can no longer crash it by nesting too deeply. serde_json, the library that reads it, is updated to 1.0.157 for three security advisories (RUSTSEC-2026-0649, -0650 and -0659)."
+msgstr ""
+
+#: packaging/data/io.winspace.Development.Native.metainfo.xml packaging/data/io.winspace.Development.metainfo.xml
+msgid "Local folders, file operations, searches and SMB shares are much faster. Closing the last window now keeps OpenXplorer in memory for 30 minutes, so the next window opens at once; Keep OpenXplorer ready in Settings turns that off. New ZIP and 7z archives can be protected with a password, and opening OpenXplorer while it is already running no longer sometimes does nothing."
 msgstr ""
 
 #: packaging/data/io.winspace.Development.Native.metainfo.xml packaging/data/io.winspace.Development.metainfo.xml

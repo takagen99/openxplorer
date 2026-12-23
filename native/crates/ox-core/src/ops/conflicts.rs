@@ -25,7 +25,9 @@ use super::error::OpsError;
 use crate::clipboard::{ClipboardFiles, ClipboardMode};
 use crate::gio_node::GioNode;
 use crate::location::{normalise, normalise_item, parent_location, require_item_uri, same_location};
-use crate::transfer::{Cancellation, Node, NodeKind, TransferMode, MAX_DEPTH, MAX_ITEMS};
+use crate::transfer::{
+    Cancellation, FreeNames, Node, NodeInfo, NodeKind, TransferMode, MAX_DEPTH, MAX_ITEMS,
+};
 
 /// What the File Conflict window shows of one side of a conflict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -247,6 +249,7 @@ fn scan_blocking(
         )));
     }
     let mut asked: HashMap<String, bool> = HashMap::new();
+    let free_names = FreeNames::of(&folder, items.len(), cancel);
     let mut scan = ConflictScan {
         mode,
         destination_folder: destination.clone(),
@@ -282,7 +285,7 @@ fn scan_blocking(
             scan: &mut scan,
             cancel,
         }
-        .place(&source, uri, &folder, destination.clone(), 0)?;
+        .place(&source, uri, &folder, destination.clone(), &free_names, 0)?;
     }
     Ok(scan)
 }
@@ -330,24 +333,34 @@ struct Scanner<'a> {
 }
 
 impl Scanner<'_> {
-    /// Plans `source` going into `folder`, at merge `depth`.
+    /// Plans `source` going into `folder`, whose names a listing found free
+    /// are `free_names`, at merge `depth`.
     fn place(
         &mut self,
         source: &GioNode,
         source_uri: String,
         folder: &GioNode,
         folder_uri: String,
+        free_names: &FreeNames,
         depth: usize,
     ) -> Result<(), OpsError> {
         let cancel = self.cancel;
-        let existing = GioNode::new(&folder.child(&source.name()).uri());
-        // OPS-027: a query the user cancelled answers "free", and "no
-        // conflicts" starts the copy at once, so it must not count.
-        let taken = unless_cancelled(cancel, || existing.exists(Some(cancel)))?;
-        if !taken {
+        let name = source.name();
+        // Listed as free a moment ago: nothing to ask.
+        if free_names.is_free(&name) {
+            unless_cancelled(cancel, || ())?;
             self.free(source_uri, folder_uri);
             return Ok(());
         }
+        let existing = folder.item(&name);
+        // OPS-027: a query the user cancelled answers "free", and "no
+        // conflicts" starts the copy at once, so it must not count.
+        // Asked once: what is there says that the name is taken too.
+        let Ok(present) = unless_cancelled(cancel, || existing.info(Some(cancel)))? else {
+            self.free(source_uri, folder_uri);
+            return Ok(());
+        };
+        let present = facts_of(&present);
         let existing_uri = canonical_uri(&existing);
         // An incoming item that is gone or cannot be read does not stop
         // the check: its name is still taken, so it stays a conflict,
@@ -358,7 +371,6 @@ impl Scanner<'_> {
         let incoming = match facts(source, cancel) {
             Ok(incoming) => incoming,
             Err(OpsError::NotFound(_) | OpsError::PermissionDenied(_)) => {
-                let present = facts(&existing, cancel)?;
                 self.conflict(
                     source_uri,
                     folder_uri,
@@ -370,17 +382,24 @@ impl Scanner<'_> {
             }
             Err(error) => return Err(error),
         };
-        let present = facts(&existing, cancel)?;
         // The folder copied into itself or a folder inside it is left to
         // the engine, which refuses it with its own message.
         let inside_itself = existing.uri() == source.uri() || is_inside(&existing.uri(), &source.uri());
         if incoming.is_folder && present.is_folder && depth < MAX_DEPTH && !inside_itself {
             let mut children = unless_cancelled(cancel, || source.children(Some(cancel)))??;
-            children.sort_by_key(|child| child.display_name().to_lowercase());
+            children.sort_by_cached_key(|child| child.display_name().to_lowercase());
+            let free_names = FreeNames::of(&existing, children.len(), cancel);
             for child in children {
                 let child_node = GioNode::new(&child.uri());
                 let child_uri = canonical_uri(&child_node);
-                self.place(&child_node, child_uri, &existing, existing_uri.clone(), depth + 1)?;
+                self.place(
+                    &child_node,
+                    child_uri,
+                    &existing,
+                    existing_uri.clone(),
+                    &free_names,
+                    depth + 1,
+                )?;
             }
             self.scan.merged_folders.push(source_uri);
             return Ok(());
@@ -436,16 +455,21 @@ fn is_inside(uri: &str, folder: &str) -> bool {
 /// The type, size and date of `node`, read without following a link.
 pub(super) fn facts(node: &GioNode, cancel: &Cancellation) -> Result<ItemFacts, OpsError> {
     let info = unless_cancelled(cancel, || node.info(Some(cancel)))??;
+    Ok(facts_of(&info))
+}
+
+/// What the File Conflict window shows of an item `info` describes.
+fn facts_of(info: &NodeInfo) -> ItemFacts {
     let is_folder = info.kind == NodeKind::Directory;
     let modified = info
         .modified
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|elapsed| elapsed.as_secs());
-    Ok(ItemFacts {
+    ItemFacts {
         is_folder,
         size: (!is_folder).then_some(info.size),
         modified,
-    })
+    }
 }
 
 #[cfg(test)]

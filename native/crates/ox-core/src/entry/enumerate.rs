@@ -22,14 +22,19 @@ use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
+use futures_util::future::{select, Either};
 use gio::prelude::*;
 
+use super::local_rows::LocalRows;
 use super::{entry_from_info, Entry, EntryError, ATTRIBUTES};
 
 /// Rows in the first batch, shown before the rest of the folder is read.
 const FIRST_BATCH_SIZE: usize = 64;
 /// Rows the reader sends at a time after the first.
 const LATER_BATCH_SIZE: usize = 512;
+/// How long after its first rows a folder's further rows are still shown
+/// together with them: less than a frame.
+const READ_TOGETHER: Duration = Duration::from_millis(10);
 /// How long later batches are merged before they are delivered.
 const MERGE_WINDOW: Duration = Duration::from_millis(250);
 
@@ -51,7 +56,23 @@ const MERGE_WINDOW: Duration = Duration::from_millis(250);
 /// The GIO failure, sorted by [`EntryError`]. When it is
 /// [`EntryError::NotMounted`], mount the location and list it again.
 pub async fn enumerate_folder(uri: &str, on_batch: impl FnMut(Vec<Entry>)) -> Result<(), EntryError> {
-    deliver(Reader::start(uri, None)?, on_batch).await
+    deliver(Reader::start(uri, None)?, VecDeque::new(), on_batch).await
+}
+
+/// Lists the folder at `uri` as [`enumerate_folder`] does, for a view that
+/// builds a row for each item: rows read within [`READ_TOGETHER`] of the
+/// first come together with them, so an everyday folder arrives whole.
+///
+/// # Errors
+///
+/// As [`enumerate_folder`].
+pub async fn enumerate_folder_for_view(
+    uri: &str,
+    on_batch: impl FnMut(Vec<Entry>),
+) -> Result<(), EntryError> {
+    let reader = Reader::start(uri, None)?;
+    let early = read_together(&reader).await;
+    deliver(reader, early, on_batch).await
 }
 
 /// A live folder reader paused after at most one screenful. Dropping
@@ -76,6 +97,17 @@ impl FolderPreload {
         })
     }
 
+    /// Waits for the first rows, or the end of a shorter folder: the
+    /// location is then known to be a folder that may be read. The rows
+    /// stay for [`Self::finish`].
+    ///
+    /// # Errors
+    ///
+    /// As [`enumerate_folder`], for a reader that failed before any row.
+    pub async fn opened(&self) -> Result<(), EntryError> {
+        self.reader.first().await
+    }
+
     /// Take over the same enumeration when the folder opens.
     ///
     /// # Errors
@@ -84,14 +116,44 @@ impl FolderPreload {
     pub async fn finish(self, on_batch: impl FnMut(Vec<Entry>)) -> Result<(), EntryError> {
         // A short listing can already have ended.
         let _ = self.resume.send(());
-        deliver(self.reader, on_batch).await
+        let early = read_together(&self.reader).await;
+        deliver(self.reader, early, on_batch).await
     }
 }
 
-async fn deliver(reader: Reader, on_batch: impl FnMut(Vec<Entry>)) -> Result<(), EntryError> {
+/// What `reader` reads until the folder ends or [`READ_TOGETHER`] after its
+/// first rows, those rows in one: an everyday folder is read by then, and
+/// its rows are sorted, built and drawn once, not the first of them and
+/// then all of them.
+async fn read_together(reader: &Reader) -> VecDeque<Read> {
+    let mut rows = match reader.next().await {
+        Read::Rows(rows) => rows,
+        last => return VecDeque::from([last]),
+    };
+    let mut time_is_up = std::pin::pin!(glib::timeout_future(READ_TOGETHER));
+    loop {
+        let next = std::pin::pin!(reader.next());
+        match select(next, time_is_up.as_mut()).await {
+            Either::Left((Read::Rows(more), _)) => rows.extend(more),
+            Either::Left((last, _)) => return VecDeque::from([Read::Rows(rows), last]),
+            Either::Right(_) => return VecDeque::from([Read::Rows(rows)]),
+        }
+    }
+}
+
+/// Passes on what was read `early`, then what `reader` reads.
+async fn deliver(
+    reader: Reader,
+    mut early: VecDeque<Read>,
+    on_batch: impl FnMut(Vec<Entry>),
+) -> Result<(), EntryError> {
     let mut batches = BatchCoalescer::new(on_batch);
     loop {
-        match reader.next().await {
+        let read = match early.pop_front() {
+            Some(read) => read,
+            None => reader.next().await,
+        };
+        match read {
             Read::Rows(rows) => {
                 if batches.push(rows, Instant::now()) {
                     // Let the main loop draw the rows and handle input, or
@@ -233,6 +295,22 @@ impl Reader {
         })
         .await
     }
+
+    /// Waits for a read without taking it; its failure, if it is one.
+    async fn first(&self) -> Result<(), EntryError> {
+        poll_fn(|context| {
+            let mut mailbox = lock(&self.mailbox);
+            match mailbox.reads.front() {
+                Some(Read::Failed(error)) => Poll::Ready(Err(error.clone())),
+                Some(Read::Rows(_) | Read::End) => Poll::Ready(Ok(())),
+                None => {
+                    mailbox.waker = Some(context.waker().clone());
+                    Poll::Pending
+                }
+            }
+        })
+        .await
+    }
 }
 
 impl Drop for Reader {
@@ -280,7 +358,7 @@ fn send(mailbox: &Mutex<Mailbox>, read: Read) -> bool {
 /// link to its target's. Read with `lstat` on the listing's worker
 /// thread; a link that cannot be read keeps what the listing found. A
 /// shortcut to a folder still opens as one.
-fn list_shortcuts_own_facts(row: &mut Entry, child: &gio::File) {
+pub(super) fn list_shortcuts_own_facts(row: &mut Entry, child: &gio::File) {
     if !row.is_shortcut() {
         return;
     }
@@ -303,7 +381,8 @@ fn listing_attributes(uri: &str) -> Cow<'static, str> {
 
 /// Reads the folder at `uri` into `mailbox`, the first
 /// [`FIRST_BATCH_SIZE`] rows on their own, then [`LATER_BATCH_SIZE`] at a
-/// time, until the end, a failure or the listing is dropped.
+/// time, until the end, a failure or the listing is dropped. The rest of a
+/// folder on this computer is read by several threads ([`LocalRows`]).
 fn read_folder(
     uri: &str,
     cancellable: &gio::Cancellable,
@@ -333,11 +412,21 @@ fn read_folder(
                 spelling.apply(&mut row, &info);
                 rows.push(row);
                 if rows.len() == batch_size {
+                    let is_first = batch_size == FIRST_BATCH_SIZE;
+                    let first_rows = (is_first && folder.is_native()).then(|| rows.clone());
                     if !send(mailbox, Read::Rows(std::mem::take(&mut rows))) {
                         break None;
                     }
                     if gate.take().is_some_and(|gate| gate.recv().is_err()) {
                         break None;
+                    }
+                    let local =
+                        first_rows.and_then(|listed| LocalRows::open(&enumerator.container(), &listed));
+                    if let Some(local) = local {
+                        break match local.read_all(cancellable, |rows| send(mailbox, Read::Rows(rows))) {
+                            Ok(()) => Some(Read::End),
+                            Err(error) => Some(Read::Failed(error.into())),
+                        };
                     }
                     batch_size = LATER_BATCH_SIZE;
                     rows = Vec::with_capacity(batch_size);
@@ -534,6 +623,30 @@ mod tests {
             .expect("the folder lists");
         assert_eq!(batch_sizes.first(), Some(&first_batch_len()));
         assert_eq!(batch_sizes.iter().sum::<usize>(), first_batch_len() + 10);
+    }
+
+    /// A preload tells a folder, before its rows are taken, from a file and
+    /// from nothing.
+    #[test]
+    fn a_preload_knows_whether_it_opened_a_folder() {
+        let folder = folder_with_files(1);
+        let uri = folder_uri(&folder);
+        let context = glib::MainContext::new();
+        let opened = |uri: &str| {
+            let preload = FolderPreload::start(uri).expect("reader");
+            (context.block_on(preload.opened()), preload)
+        };
+        let (answer, preload) = opened(&uri);
+        assert_eq!(answer, Ok(()));
+        let mut rows = 0;
+        context
+            .block_on(preload.finish(|batch| rows += batch.len()))
+            .expect("listed");
+        assert_eq!(rows, 1, "the rows were kept");
+        let (file, _) = opened(&format!("{uri}/file%200.txt"));
+        assert!(matches!(file, Err(EntryError::NotDirectory(_))), "{file:?}");
+        let (missing, _) = opened(&format!("{uri}/missing"));
+        assert!(matches!(missing, Err(EntryError::NotFound(_))), "{missing:?}");
     }
 
     /// parity: PERF-002

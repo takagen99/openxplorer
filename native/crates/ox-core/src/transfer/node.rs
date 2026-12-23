@@ -47,6 +47,17 @@ pub struct NodeInfo {
 }
 
 impl NodeInfo {
+    /// What a listing says of a regular file of `size` bytes.
+    pub(crate) fn listed_file(size: u64) -> Self {
+        Self {
+            kind: NodeKind::File,
+            size,
+            mode: None,
+            modified: None,
+            identity: None,
+        }
+    }
+
     /// True when `current`, queried later, still describes the item this
     /// info describes: the same object and kind, and for anything but a
     /// folder the same size and modification time. A value either query
@@ -180,6 +191,14 @@ pub trait Node: Send + Sync {
             .collect())
     }
 
+    /// The path of a real local item, whose tree is walked by path before
+    /// it is copied, moved or deleted: the listing of a local folder is as
+    /// fresh as asking about each item in it. `None`, the default, has the
+    /// tree walked node by node.
+    fn walks_by_path(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Creates this folder. Exclusive: it never reuses an existing item.
     ///
     /// # Errors
@@ -204,6 +223,27 @@ pub trait Node: Send + Sync {
         cancel: &Cancellation,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<(), TransferError>;
+
+    /// [`Node::info`] and [`Node::copy_file`] in one step, for a regular
+    /// file of at most `limit` bytes, where asking about the open file
+    /// saves round trips to a server. The info returned is what the file
+    /// was when it was opened to be copied. `None`, with nothing created,
+    /// when it is not such a file or the backend gains nothing, which is
+    /// the default: the caller then takes the two steps.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::copy_file`].
+    fn inspect_and_copy(
+        &self,
+        _target: &dyn Node,
+        _limit: u64,
+        cancel: &Cancellation,
+        _progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<Option<NodeInfo>, TransferError> {
+        cancel.check()?;
+        Ok(None)
+    }
 
     /// Opens this regular file to read its bytes, without following a
     /// symbolic link: for a copy the engine streams itself
@@ -457,6 +497,14 @@ pub trait Node: Send + Sync {
         false
     }
 
+    /// True for an item on an SMB share, where every question about a path
+    /// takes round trips to the server and waits for the one before it: the
+    /// engine then asks no more than it needs, and stages a single file
+    /// beside its final name instead of in a private folder.
+    fn is_on_share(&self) -> bool {
+        false
+    }
+
     /// True when a native copy into `target_folder` keeps this item's own
     /// name whatever target name is asked for (MTP `CopyObject` within one
     /// device).
@@ -479,6 +527,11 @@ pub trait Node: Send + Sync {
     /// nothing.
     fn filesystem(&self, _cancel: Option<&Cancellation>) -> Option<FilesystemInfo> {
         None
+    }
+
+    /// The id of [`Self::filesystem`], for a caller that needs no more.
+    fn filesystem_id(&self, cancel: Option<&Cancellation>) -> Option<String> {
+        self.filesystem(cancel).and_then(|info| info.id)
     }
 
     /// Writes out to its drive what the file system holding this item

@@ -387,7 +387,8 @@ impl Decoding {
         Ok((source, archive))
     }
 
-    /// Decodes the block `request` asks for, sending each file.
+    /// Decodes the block of `archive` that `request` asks for, sending
+    /// each file, and with it each empty one that lies between them.
     fn decode(
         &self,
         source: &mut Box<dyn ArchiveStream>,
