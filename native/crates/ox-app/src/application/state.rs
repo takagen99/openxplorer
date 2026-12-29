@@ -94,6 +94,8 @@ impl AppState {
 
     /// Counts this start of the app for the GitHub star prompt (UPD-023).
     pub(super) fn count_launch_for_star_prompt(&self) {
+        // First, while a new profile still has no settings file.
+        self.context.skip_search_hint_in_a_new_profile();
         self.context.count_launch_for_star_prompt();
     }
 
@@ -133,6 +135,7 @@ impl AppState {
         // it is made on a thread of its own, so the first window or Open
         // dialog never waits for it (`volume_monitor.rs`).
         crate::volume_monitor::start();
+        crate::tooltip_guard::let_the_pointer_through_tooltips();
         // Installing the skin forces GTK's own theme and its dark
         // preference off, so what GTK says of the desktop is read first.
         let gtk_desktop = GtkDesktop::read(&display);
@@ -679,7 +682,8 @@ mod tests {
     use std::path::Path;
 
     use ox_core::integration::{FileManagerMethod, FileManagerRequest};
-    use ox_core::location::SETTINGS_URI;
+    /// Where Settings opens: General, its first category.
+    const SETTINGS_URI: &str = "ox:settings/general";
     use ox_core::settings::{Appearance, PreferencesUpdate, Theme};
     use tempfile::TempDir;
 
@@ -1513,13 +1517,12 @@ mod tests {
         let app = TestApp::new();
         let first = app.state.open_window(&application(), None).downgrade();
         let second = app.state.open_window(&application(), None).downgrade();
+        // A window that still reads its folder is kept until that ends.
         first.upgrade().expect("the first window is open").close();
-        settle();
-        assert!(first.upgrade().is_none(), "a closed window is released");
+        wait_until("the closed window to be released", || first.upgrade().is_none());
         assert!(second.upgrade().is_some());
         second.upgrade().expect("the second window is open").close();
-        settle();
-        assert!(second.upgrade().is_none());
+        wait_until("the last window to be released", || second.upgrade().is_none());
         assert!(browser_windows().is_empty());
     }
 }

@@ -33,6 +33,7 @@ mod previous_versions;
 mod recent_privacy;
 mod saved_searches;
 mod search_cache;
+mod search_hint;
 mod star_prompt;
 mod tab_sessions;
 mod write_holds;
@@ -117,6 +118,9 @@ mod imp {
         pub(super) skin: OnceCell<Skin>,
         /// The shared settings file and its queue of changes.
         pub(super) settings: OnceCell<Rc<SettingsStore>>,
+        /// The windows are to hear `places-changed` once every queued
+        /// change of the settings is saved.
+        pub(super) owes_places_changed: Cell<bool>,
         /// The keyring, the servers being signed out, the network
         /// locations browsed this session and the kernel's SMB mounts.
         pub(super) network: NetworkServices,
@@ -155,6 +159,9 @@ mod imp {
         /// The GitHub star prompt is due this session and no window has
         /// shown it yet.
         pub(super) star_prompt_due: Cell<bool>,
+        /// The hint that the settings search moved was put away, or is not
+        /// for this profile, whatever the settings file read last says.
+        pub(super) search_hint_seen: Cell<bool>,
         /// The prompt to make the app the default file explorer may be
         /// shown this session and no window has taken it yet.
         pub(super) default_prompt_due: Cell<bool>,
@@ -268,6 +275,15 @@ impl AppContext {
         imp.settings
             .set(SettingsStore::new(settings))
             .expect("a new AppContext has no settings yet");
+        context.settings().connect_idle(glib::clone!(
+            #[weak]
+            context,
+            move || {
+                if context.imp().owes_places_changed.take() {
+                    context.notify_places_changed();
+                }
+            }
+        ));
         context.watch_known_folders(folder_locations);
         context.follow_search_preferences();
         context.read_saved_searches();
@@ -283,6 +299,12 @@ impl AppContext {
             .skin
             .get()
             .expect("AppContext::new is the only constructor and sets the skin")
+    }
+
+    /// Whether a change of the settings is still being saved, for tests.
+    #[cfg(test)]
+    pub(crate) fn is_saving_settings(&self) -> bool {
+        self.settings().is_busy()
     }
 
     fn settings(&self) -> &Rc<SettingsStore> {
@@ -343,10 +365,12 @@ impl AppContext {
     /// Looks for a newer release once a day, from the launch, unless
     /// Settings › About turned that off (UPD-001). `now` is the time in
     /// seconds since the Unix epoch; a last check in the future, after
-    /// the clock was set back, does not hold the next one off.
+    /// the clock was set back, does not hold the next one off. The Flathub
+    /// build never checks on its own: Flathub updates it, and publishes a
+    /// release some time after GitHub does.
     pub(crate) fn check_for_updates_if_due(&self, now: u64) {
         let preferences = self.settings_data().preferences;
-        if !preferences.update_checks {
+        if crate::config::IS_FLATHUB || !preferences.update_checks {
             return;
         }
         let checked_recently = preferences
@@ -696,7 +720,15 @@ impl AppContext {
     }
 
     /// Tells every window to redraw its sidebar and landing page.
+    ///
+    /// Waits for the changes still being saved: the windows show the
+    /// settings as saved last, so told between two of the user's choices
+    /// they would take back the second one until it is saved too.
     fn notify_places_changed(&self) {
+        if self.settings().is_busy() {
+            self.imp().owes_places_changed.set(true);
+            return;
+        }
         self.follow_search_preferences();
         self.export_pins();
         self.emit_by_name::<()>(PLACES_CHANGED, &[]);

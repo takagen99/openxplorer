@@ -25,8 +25,10 @@ use crate::application::AppAction;
 use crate::theme::Skin;
 use crate::window::BrowserWindow;
 
-/// How long a test waits for the window to settle before it fails.
-pub(crate) const WAIT_LIMIT: Duration = Duration::from_secs(8);
+/// How long a test waits for the window to settle before it fails. Only a
+/// failing test waits this long; a copy or a save flushed to the disk of a
+/// busy machine can take longer than ten seconds.
+pub(crate) const WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 /// How often a waiting test checks its condition again.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -415,6 +417,14 @@ impl TestWindow {
         wait_until(what, || !self.window.is_loading());
     }
 
+    /// Waits until every change of the settings is saved and the windows
+    /// have heard of it, which they do only after the file holds it. They
+    /// then show the settings as saved, so a choice a test makes before
+    /// that is shown as it was for a moment.
+    pub(crate) fn wait_for_saves(&self) {
+        wait_until("the settings to be saved", || !self.context.is_saving_settings());
+    }
+
     /// The directory of the window's settings file, for tests that change
     /// it as another process would.
     pub(crate) fn settings_directory(&self) -> &Path {
@@ -492,6 +502,8 @@ impl TestWindow {
     /// Saves `update` to the settings file, as another process would, and
     /// waits until the window follows it.
     pub(crate) fn change_preferences(&self, update: &ox_core::settings::PreferencesUpdate) {
+        // Whatever is still being saved is part of what the window follows.
+        self.wait_for_saves();
         let mut wanted = self.context.settings_data().preferences;
         wanted.apply(update);
         Settings::open(self.settings_directory())
@@ -672,6 +684,17 @@ fn capture_directory() -> Option<PathBuf> {
     let directory = PathBuf::from(std::env::var_os("OX_NATIVE_CAPTURE_DIR")?);
     fs::create_dir_all(&directory).expect("capture directory");
     Some(directory)
+}
+
+/// The themes a test draws only for its pictures: both while pictures are
+/// taken, and otherwise only the light one, as the second would repeat the
+/// test without checking anything more.
+pub(crate) fn captured_themes() -> &'static [&'static str] {
+    if std::env::var_os("OX_NATIVE_CAPTURE_DIR").is_some() {
+        &["light", "dark"]
+    } else {
+        &["light"]
+    }
 }
 
 /// Saves a PNG of `window` into `$OX_NATIVE_CAPTURE_DIR`, when set, for

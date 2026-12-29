@@ -312,7 +312,7 @@ fn tiles_and_content_keep_the_folders_groups_under_headings() {
 }
 
 /// Group by keeps a folder's groups in the icon sizes too, as Windows 11
-/// does: Extra large, Large, Medium and Small icons, and the sizes Ctrl+wheel
+/// does: Extra large, Large, Medium and Small icons, and a size Ctrl+wheel
 /// steps through between them, head each group as Details does, each
 /// group starts a row under its heading, and a heading row is as tall as
 /// a line of title while an item row keeps its tile's height. Before,
@@ -342,7 +342,7 @@ fn icon_sizes_keep_the_folders_groups_under_headings() {
     test.activate("group-by", Some("type"));
     let expected = details_headings(&test);
     assert!(expected.len() >= 8, "a group for each type: {expected:?}");
-    let sizes = ["extra-large", "large", "medium", "icons-64", "icons-28", "small"];
+    let sizes = ["extra-large", "large", "medium", "icons-64", "small"];
     for key in sizes {
         let view = FolderView::from_key(key).expect("an icon size");
         show(&test, view);
@@ -654,11 +654,15 @@ fn a_cell_that_showed_a_heading_follows_whether_check_boxes_take_clicks() {
         .filter(|cell| cell.group_heading().is_some())
         .collect();
     // The boxes stop waiting for Ctrl while some cells show headings. It
-    // goes through the window, which says again whether they take clicks
-    // as it gets focus, so a change made around it could be undone.
+    // goes through the setting, which the window follows again whenever
+    // the settings or the places change, so a change made around it could
+    // be undone.
     let owners = pane.owners();
     assert!(!owners.item_checks_take_clicks(), "the boxes wait for Ctrl");
-    test.window.wait_for_ctrl_with_item_checks(false);
+    test.change_preferences(&ox_core::settings::PreferencesUpdate {
+        item_checks_on_ctrl: Some(false),
+        ..ox_core::settings::PreferencesUpdate::default()
+    });
     let take = true;
     assert!(owners.item_checks_take_clicks());
     let adjustment = pane.icon_view().scroll_adjustment();

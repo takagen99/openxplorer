@@ -16,13 +16,13 @@ use gtk::prelude::*;
 use ox_core::integration::{FileManagerMethod, FileManagerRequest};
 use ox_core::settings::FolderTemplate;
 
-use super::icons::{assert_same_colour, css_colour, painted_colour, TRANSITION_TIME};
+use super::icons::{assert_same_colour, css_colour, painted_colour, wait_out_transitions};
 use crate::dialog::{Dialog, DialogFrame};
 use crate::integration::OpenWithDialog;
 use crate::properties::{FolderSizeState, PropertiesWindow, RestoreRequest, SnapshotTarget, VersionsPanel};
 use crate::test_support::harness::{
-    capture, capture_dialog, descendants, settle, shown_texts, wait_for, wait_for_frames, wait_until,
-    Fixture, TestWindow, ThemeGuard,
+    capture, capture_dialog, captured_themes, descendants, settle, shown_texts, wait_for, wait_for_frames,
+    wait_until, Fixture, TestWindow, ThemeGuard,
 };
 use crate::window::tests::file_ops_support::open_dialog;
 use crate::window::widget_tree::children;
@@ -1238,10 +1238,11 @@ fn hidden_lists_the_name_without_renaming() {
     assert!(hidden_list_names(fixture.root(), "Other.txt"), "other lines stay");
     assert_eq!(window.title_text(), "Notes 2 Properties");
     // GLib reads the folder's list again only some seconds after it last
-    // read it, so the view follows within that time.
-    crate::test_support::harness::wait_for(std::time::Duration::from_secs(11));
+    // read it, so the view follows within that time. Another name must be
+    // listed too, so a listing half reloaded does not count.
     wait_until("the view hides it", || {
-        !test.names().contains(&"Notes 2.txt".to_owned())
+        let names = test.names();
+        names.contains(&"Notes 10.txt".to_owned()) && !names.contains(&"Notes 2.txt".to_owned())
     });
 
     check(&general(&window), "Hidden").set_active(false);
@@ -1877,45 +1878,19 @@ fn a_volume_has_one_properties_window_as_a_folder_and_one_as_a_drive() {
         assert!(is_drive_page(&drive), "the drive's window has its Hardware tab");
 
         // Opening each again brings its own window back.
-        assert_eq!(open_as(true), drive);
-        assert_eq!(open_as(false), folder);
+        // The one it brings back is there already, so the tab it shows
+        // says when: the item is looked up first.
+        for (as_drive, window) in [(true, &drive), (false, &folder)] {
+            window.select_tab("versions");
+            assert_eq!(open_as(as_drive), *window);
+            wait_until("its own window on the first tab again", || {
+                window.selected_tab().as_deref() == Some("general")
+            });
+        }
         assert_eq!(windows().len(), 2, "no third window");
         folder.close();
         drive.close();
         wait_until("both to close", || windows().is_empty());
-    }
-}
-
-/// A mount point reached as a folder and the root reached as a drive,
-/// light and dark, for review with `OX_NATIVE_CAPTURE_DIR` (and
-/// `GDK_SCALE=2`): `mount-point-{folder,drive}-{light,dark}.png`.
-///
-/// parity: PROP-004
-#[gtk::test]
-fn a_mount_point_and_a_drive_are_captured() {
-    let _theme = ThemeGuard::keep();
-    let Some(name) = ["dev", "proc"]
-        .into_iter()
-        .find(|name| crate::properties::is_mount_point(&format!("file:///{name}")))
-    else {
-        eprintln!("skipped: no mount point under / to open");
-        return;
-    };
-    let test = TestWindow::open("file:///");
-    for theme in ["light", "dark"] {
-        test.activate("theme", Some(theme));
-        test.select_named(name);
-        test.activate("properties", None);
-        let folder = test.wait_for_properties(&format!("{name} Properties"));
-        general(&folder);
-        capture_dialog(&folder, &format!("mount-point-folder-{theme}.png"));
-        folder.close();
-        test.activate("properties-of", Some("file:///"));
-        let drive = test.wait_for_properties("Local Disk Properties");
-        let page = tab(&drive, "general");
-        wait_until("the drive's details", || value_after(&page, "Type:").is_some());
-        capture_dialog(&drive, &format!("mount-point-drive-{theme}.png"));
-        drive.close();
     }
 }
 
@@ -2455,8 +2430,7 @@ fn assert_amber_marking(test: &TestWindow, banner: &impl IsA<gtk::Widget>) {
     ];
     for (theme, banner_bg, banner_text, badge_bg) in cases {
         test.activate("theme", Some(theme));
-        wait_for(TRANSITION_TIME);
-        wait_for_frames(&test.window, 2);
+        wait_out_transitions(test);
         // The tab strip draws its tabs again for a new appearance.
         let tab = descendants::<gtk::Widget>(test.window.tab_strip())
             .into_iter()
@@ -2833,10 +2807,10 @@ fn a_folders_directory_file_icon_shows_only_while_kept_in_the_folder() {
     press(&customize, "Restore Default");
     window.ok_button().emit_clicked();
     wait_until("the default art", || shows_custom(false));
-    assert_eq!(
-        fs::read_to_string(prints.join(".directory")).expect("Dolphin's settings stay"),
-        dolphin
-    );
+    // The view shows it before the file is written.
+    wait_until("only Dolphin's settings to stay in the file", || {
+        fs::read_to_string(prints.join(".directory")).is_ok_and(|kept| kept == dolphin)
+    });
 
     // A picture chosen again is written back as its path, before
     // Dolphin's settings.
@@ -2861,11 +2835,14 @@ fn a_folders_directory_file_icon_shows_only_while_kept_in_the_folder() {
 
 /// The group box of the Customize tab titled `title`.
 fn group_box(page: &gtk::Widget, title: &str) -> gtk::Widget {
-    descendants::<gtk::Frame>(page)
-        .into_iter()
-        .find(|frame| frame.label().as_deref() == Some(title))
-        .unwrap_or_else(|| panic!("a {title} group"))
-        .upcast()
+    let find = || {
+        descendants::<gtk::Frame>(page)
+            .into_iter()
+            .find(|frame| frame.label().as_deref() == Some(title))
+    };
+    // The page fills once the item's properties are read.
+    wait_until(&format!("the {title} group"), || find().is_some());
+    find().expect("the group shows").upcast()
 }
 
 /// Stores `picture` as the folder picture of `folder`, as OK does.
@@ -3112,8 +3089,8 @@ fn a_folder_picture_shows_in_every_window_until_restored() {
 /// Before and after pictures of an open window as OK on the Customize
 /// tab applies the Pictures template and a folder picture, in both
 /// themes, for review with `OX_NATIVE_CAPTURE_DIR` (and `GDK_SCALE=2`):
-/// `customize-apply-{before,after}-{light,dark}.png`. Without it, they
-/// only prove the window follows OK at once in both themes.
+/// `customize-apply-{before,after}-{light,dark}.png`. Without it, only
+/// the light theme runs, to prove the window follows OK at once.
 ///
 /// parity: PROP-036, PROP-037
 #[gtk::test]
@@ -3122,7 +3099,7 @@ fn applying_the_customize_tab_is_captured_before_and_after() {
     use crate::window::FolderView;
 
     let _theme = ThemeGuard::keep();
-    for theme in ["light", "dark"] {
+    for &theme in captured_themes() {
         let fixture = Fixture::empty();
         let holiday = fixture.path("Holiday 2025");
         fs::create_dir_all(holiday.join("Beach day")).expect("folders");

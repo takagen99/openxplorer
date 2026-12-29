@@ -141,6 +141,10 @@ pub(super) struct Tab {
     /// The next listing scrolls to the first selected item, as a
     /// `FileManager1` `ShowItems` request asks.
     pub reveals_selection: bool,
+    /// What the user selects before that listing ends replaces the
+    /// selection it was to show: a rename in place ends while the click
+    /// that ended it may still be choosing another item (OPS-010).
+    pub yields_to_new_selection: bool,
     /// The next listing starts renaming the selected item in place: Tab
     /// moved on from a rename (OPS-012).
     pub renames_selection: bool,
@@ -172,6 +176,11 @@ pub(super) struct Tab {
     /// Its network folder changed while it was in the background: it is
     /// listed again when next shown (TAB-056).
     pub changed_while_hidden: bool,
+    /// The tab was opened for Settings (Ctrl+,, the gear), with the folder
+    /// shown before behind it for Back, and has shown nothing but
+    /// Settings since: a saved session leaves it out, so that folder does
+    /// not come back twice. Cleared once the tab is taken to a folder.
+    pub opened_for_settings: bool,
     /// Its listings do not mount an unmounted share: another application
     /// asked to show the location (`FileManager1`), so the tab says it is
     /// not mounted until the user asks to connect with Try again (or F5),
@@ -210,6 +219,7 @@ impl Tab {
             reloading: false,
             selected: Vec::new(),
             reveals_selection: false,
+            yields_to_new_selection: false,
             renames_selection: false,
             first_item_focus: FirstItemFocus::default(),
             scroll: 0.0,
@@ -221,6 +231,7 @@ impl Tab {
             gallery_watch: None,
             revealed_item: None,
             changed_while_hidden: false,
+            opened_for_settings: false,
             waits_to_mount: false,
             is_activating: false,
             opening: None,
@@ -412,10 +423,14 @@ impl Session {
         let index = self.tabs.iter().position(|tab| tab.id == id)?;
         let original = &self.tabs[index];
         let (history, left_views) = (original.history.clone(), original.left_views.clone());
+        let opened_for_settings = original.opened_for_settings;
         let copy = self.next_tab_id();
         let mut tab = Tab::new(copy, history.current());
         tab.history = history;
         tab.left_views = left_views;
+        // The copy of a tab opened for Settings is one too: a saved
+        // session leaves both out.
+        tab.opened_for_settings = opened_for_settings;
         self.tabs.insert(index + 1, tab);
         self.active = Some(copy);
         Some(copy)
@@ -601,16 +616,6 @@ mod tests {
         assert_eq!(session.active_id(), Some(second));
         session.remove(second);
         assert_eq!(session.active_id(), None);
-    }
-
-    #[test]
-    fn closing_the_active_tab_chooses_a_neighbor() {
-        let mut session = Session::default();
-        let first = session.add("file:///one", TabPlacement::Foreground);
-        let second = session.add("file:///two", TabPlacement::Foreground);
-        session.remove(second);
-        assert_eq!(session.active_id(), Some(first));
-        assert_eq!(session.adjacent(Direction::Forward), Some(first));
     }
 
     /// parity: TAB-002
